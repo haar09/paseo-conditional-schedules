@@ -1,0 +1,18 @@
+{
+  "id": "conditional-schedules",
+  "name": "Conditional Schedules",
+  "description": "Check a command before starting a Paseo schedule, running a script or sending a notification.",
+  "icon": "assets/icon.png",
+  "media": ["assets/screenshot.png"],
+  "requirements": { "paseo": ">=0.22.3" },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--legacy-peer-deps",
+      "--no-audit"
+    ]
+  ]
+}

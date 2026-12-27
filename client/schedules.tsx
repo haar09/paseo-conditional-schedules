@@ -1,0 +1,298 @@
+import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { controlRpc, statusRpc } from "../shared/rpc";
+
+function timestamp(value: string | null, timeZone: string) {
+  if (!value) return "—";
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(new Date(value));
+  } catch {
+    return value;
+  }
+}
+
+const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
+
+export function Schedules({ theme, layout, host }: PluginScreenProps) {
+  return <HostSchedules key={host.id} theme={theme} layout={layout} host={host} />;
+}
+
+function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" | "layout" | "host">) {
+  const { compact } = layout;
+  const c = theme.colors;
+  const sm = theme.fontSize?.sm ?? 12;
+  const body = theme.fontSize?.base ?? 14;
+  const muted = { color: c.foregroundMuted, fontSize: sm };
+  const mono = { ...muted, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" };
+  const fetchStatus = useRpc(statusRpc);
+  const control = useRpc(controlRpc);
+  const query = useQuery({
+    queryKey: ["conditional-schedules", host.id],
+    queryFn: () => fetchStatus({}),
+    refetchInterval: 10000,
+    retry: 1,
+  });
+  const action = useMutation({
+    mutationFn: control,
+    retry: false,
+    onSettled: async () => {
+      await query.refetch();
+    },
+  });
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const [filter, setFilter] = useState<"All" | "Active" | "Paused">("All");
+  const jobs = query.data?.jobs ?? [];
+  const paused = jobs.filter((j) => j.paused).length;
+  const counts = { All: jobs.length, Active: jobs.length - paused, Paused: paused };
+  const problem = query.error?.message || query.data?.error;
+  const visible = jobs.filter((j) => filter === "All" || j.paused === (filter === "Paused"));
+
+  function button(label: string, icon: string, press: () => void, disabled = false, primary = false) {
+    const color = primary ? c.accentForeground : c.foreground;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        disabled={disabled}
+        onPress={press}
+        style={({ pressed }) => ({
+          ...row,
+          gap: 6,
+          paddingHorizontal: 12,
+          minHeight: compact ? 42 : 34,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: primary ? c.accent : c.border,
+          backgroundColor: primary ? c.accent : c.surface1,
+          opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
+        })}
+      >
+        <Icon name={icon} size={14} color={color} />
+        <Text style={{ color, fontSize: sm, fontWeight: "600" }}>{label}</Text>
+      </Pressable>
+    );
+  }
+
+  return (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: c.surface0 }}
+      contentContainerStyle={{ padding: compact ? 16 : 32 }}
+    >
+      <View style={{ width: "100%", maxWidth: 960, alignSelf: "center", gap: 14 }}>
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <View style={{ flex: 1, gap: 6 }}>
+            <View style={row}>
+              <Icon name="Server" size={14} color={c.foregroundMuted} />
+              <Text style={muted}>{host.label}</Text>
+            </View>
+            <Text style={{ color: c.foreground, fontSize: theme.fontSize?.["2xl"] ?? 24, fontWeight: "700" }}>
+              Conditional schedules
+            </Text>
+          </View>
+          {button("Refresh", "RefreshCw", () => void query.refetch(), query.isFetching)}
+        </View>
+        <View style={{ ...row, flexWrap: "wrap", gap: 4, marginVertical: 4 }}>
+          {(["All", "Active", "Paused"] as const).map((item) => {
+            const selected = filter === item;
+            return (
+              <Pressable
+                key={item}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                onPress={() => {
+                  setFilter(item);
+                  setConfirm(null);
+                }}
+                style={{
+                  paddingVertical: compact ? 12 : 8,
+                  paddingHorizontal: compact ? 9 : 14,
+                  borderRadius: 8,
+                  backgroundColor: selected ? c.surface2 : c.surface0,
+                }}
+              >
+                <Text
+                  style={{
+                    color: selected ? c.foreground : c.foregroundMuted,
+                    fontSize: sm,
+                    fontWeight: "600",
+                  }}
+                >
+                  {item} {counts[item]}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {problem ? (
+          <Text selectable style={{ color: c.statusDanger, fontSize: body }}>
+            {problem}
+          </Text>
+        ) : null}
+        {query.isLoading ? <Text style={muted}>Loading schedules…</Text> : null}
+        {query.data && !problem && !visible.length ? (
+          <Text style={{ color: c.foreground, fontSize: body }}>
+            {jobs.length
+              ? "No schedules match this filter."
+              : "Add jobs to the configuration file below, then reload the plugin."}
+          </Text>
+        ) : null}
+        {visible.map((job) => {
+          const pending = action.variables?.id === job.id && action.isPending;
+          const feedback =
+            action.variables?.id === job.id && !pending
+              ? action.error?.message || (action.data?.ok ? null : action.data?.message)
+              : null;
+          const disabled = action.isPending || !!problem;
+          const running = job.status.toLowerCase() === "running";
+          const statusColor = /error|fail/i.test(job.status)
+            ? c.statusDanger
+            : /skip|idle|wait|never/i.test(job.status)
+              ? c.foregroundMuted
+              : c.statusSuccess;
+          const icon = /notify|notification/i.test(job.action)
+            ? "Bell"
+            : /agent|prompt|schedule/i.test(job.action)
+              ? "Bot"
+              : "Terminal";
+          return (
+            <View
+              key={job.id}
+              style={{
+                padding: compact ? 14 : 20,
+                borderRadius: 14,
+                backgroundColor: c.surface1,
+                borderWidth: 1,
+                borderColor: c.border,
+                gap: 14,
+              }}
+            >
+              <View
+                style={{
+                  ...row,
+                  flexDirection: compact ? "column" : "row",
+                  alignItems: compact ? "stretch" : "center",
+                  gap: 14,
+                }}
+              >
+                <View style={{ ...row, gap: 12, flexGrow: 1, flexShrink: 1 }}>
+                  <View style={{ padding: 10, borderRadius: 10, backgroundColor: c.surface2 }}>
+                    <Icon name={icon} size={20} color={c.foreground} />
+                  </View>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text
+                      style={{ color: c.foreground, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "600" }}
+                    >
+                      {job.name}
+                    </Text>
+                    <View style={{ ...row, flexWrap: "wrap" }}>
+                      <Text style={muted}>{job.action}</Text>
+                      <Text selectable style={mono}>
+                        {job.cron}
+                      </Text>
+                      <Text style={muted}>{job.timezone}</Text>
+                    </View>
+                  </View>
+                </View>
+                <View style={{ ...row, flexWrap: "wrap" }}>
+                  {button(
+                    job.paused ? "Resume" : "Pause",
+                    job.paused ? "RotateCw" : "Pause",
+                    () => {
+                      setConfirm(null);
+                      action.mutate({ id: job.id, op: job.paused ? "resume" : "pause" });
+                    },
+                    disabled,
+                  )}
+                  {!job.paused &&
+                    button(
+                      "Run now",
+                      "Play",
+                      () => setConfirm(job.id),
+                      disabled || running || confirm === job.id,
+                    )}
+                </View>
+              </View>
+              <View
+                style={{
+                  ...row,
+                  flexWrap: "wrap",
+                  borderTopColor: c.border,
+                  borderTopWidth: 1,
+                  paddingTop: 12,
+                  columnGap: 18,
+                }}
+              >
+                <View style={{ ...row, gap: 6 }}>
+                  <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: statusColor }} />
+                  <Text
+                    style={{
+                      color: statusColor,
+                      fontSize: sm,
+                      fontWeight: "600",
+                      textTransform: "capitalize",
+                    }}
+                  >
+                    {job.status}
+                  </Text>
+                </View>
+                <Text style={muted}>Last run {timestamp(job.last, job.timezone)}</Text>
+                <Text style={{ ...muted, color: job.paused ? c.statusWarning : c.foreground }}>
+                  {job.paused ? "Paused" : "Next run  " + timestamp(job.next, job.timezone)}
+                </Text>
+              </View>
+              {!!job.detail && (
+                <Text selectable style={muted}>
+                  {job.detail}
+                </Text>
+              )}
+              {confirm === job.id && !job.paused && (
+                <View style={{ ...row, flexWrap: "wrap" }}>
+                  <Text style={{ color: c.foreground, fontSize: body, flexGrow: 1, flexShrink: 1 }}>
+                    Run {job.name} now? This can trigger the configured action.
+                  </Text>
+                  {button("Cancel", "X", () => setConfirm(null))}
+                  {button(
+                    "Confirm run",
+                    "Play",
+                    () => {
+                      setConfirm(null);
+                      action.mutate({ id: job.id, op: "run" });
+                    },
+                    disabled || running,
+                    true,
+                  )}
+                </View>
+              )}
+              {pending && <Text style={muted}>Working…</Text>}
+              {feedback && (
+                <Text
+                  selectable
+                  style={{ fontSize: sm, color: action.data?.ok ? c.foregroundMuted : c.statusDanger }}
+                >
+                  {feedback}
+                </Text>
+              )}
+            </View>
+          );
+        })}
+        {query.data && (
+          <View style={{ ...row, paddingVertical: 8 }}>
+            <Icon name="FileJson" size={15} color={c.foregroundMuted} />
+            <Text selectable style={{ ...mono, flex: 1 }}>
+              {query.data.configPath}
+            </Text>
+          </View>
+        )}
+      </View>
+    </ScrollView>
+  );
+}
