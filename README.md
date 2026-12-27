@@ -12,30 +12,23 @@ On the daemon host with Paseo 0.22.3 or later and npm, review the code and run
 paseo plugin install git:haar09/paseo-conditional-schedules
 ```
 
-Open **Conditional schedules** in the sidebar. It shows the path to the host configuration, normally `~/.paseo/plugin-data/conditional-schedules/jobs.json`. The plugin starts empty. Create that file as the daemon user with permissions 0600. For a first check on a POSIX host, use
+## Manage jobs in Paseo
 
-```json
-{
-  "jobs": [
-    {
-      "id": "ready",
-      "name": "Build ready",
-      "cron": "*/15 * * * *",
-      "timezone": "Europe/Istanbul",
-      "check": ["test", "-f", "build.ready"],
-      "action": { "notify": "Build is ready" }
-    }
-  ]
-}
-```
+Open **Conditional schedules** in the sidebar. Select **New job** to create a schedule or **Edit** on a job to change it. Changes take effect when saved. New jobs start active at the next scheduled time. You can pause an existing job before editing. Deleting a job requires confirmation and leaves any linked native Paseo schedule intact.
 
-Run `paseo plugin reload conditional-schedules` after editing. Press **Run now** to check immediately. This example skips unless a file named `build.ready` exists in the daemon user's home. It sends a notification each time the file is present.
+![Editing a conditional job](assets/editor.png)
+
+For a first check on a POSIX host, choose a 15-minute cadence. Enter `test` as the check executable and add `-f` and `build.ready` as two separate arguments. Choose a notification and enter `Build is ready`. Save, then press **Run now**. The check skips unless the file exists in the daemon user's home.
+
+### File configuration
+
+The editor saves to `$PASEO_HOME/plugin-data/conditional-schedules/jobs.json` (normally under `~/.paseo`). If you edit that file manually, run `paseo plugin reload conditional-schedules`. The editor checks for file changes and stale forms before writing. Wait for a running job to finish before changing or deleting it.
 
 ## Trigger a prompt conditionally
 
 1. Create a Paseo schedule containing the prompt, model and working directory. Find its ID with `paseo schedule ls`.
 2. Run `paseo schedule pause <id>` to prevent the original cadence from also launching agents.
-3. Add a job like this to the array. Replace the ID and executable with your own.
+3. Choose **New job**, set a check executable and select **Paseo schedule** as the action. Enter the native schedule ID. Here is the equivalent entry in the file’s `jobs` array.
 
 ```json
 {
@@ -63,7 +56,7 @@ The action calls `paseo schedule run-once <id> --json` using the daemon environm
 
 ## Trust and development
 
-Paseo plugins run unsandboxed. Protect the jobs file and executables. Clients can trigger configured jobs. Keep secrets in host-managed credentials. Git installation runs npm ci for the locked Croner runtime dependency with install scripts disabled. A directory install requires installing dependencies yourself.
+Paseo plugins run unsandboxed. Protect the jobs file and executables. Only install on hosts where all connected clients are trusted to read job arguments, edit commands and run programs as the daemon user. Keep secrets in host-managed credentials. Git installation runs npm ci for the locked Croner runtime dependency with install scripts disabled. A directory install requires installing dependencies yourself.
 
 ```sh
 npm ci --legacy-peer-deps --ignore-scripts

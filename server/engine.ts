@@ -5,6 +5,9 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import type { Change, Draft } from "../shared/rpc";
 import { join } from "node:path";
 import { dispatch, parseJobs, type Notify } from "./jobs";
 
@@ -31,6 +34,11 @@ export function createEngine(
   const states = new Map<string, State>();
   let jobs: Entry[] = [];
   let error: string | null = null;
+  let revision: string = randomUUID();
+  let source: string | null = null;
+  const readConfig = () =>
+    existsSync(configPath) ? readFileSync(configPath, "utf8") : null;
+
   function save() {
     const tmp = file + "." + process.pid + ".tmp";
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(states), null, 2), {
@@ -42,8 +50,9 @@ export function createEngine(
     return j.clock.nextRun(now())?.toISOString() ?? null;
   }
   try {
-    if (existsSync(configPath)) {
-      jobs = parseJobs(readFileSync(configPath, "utf8"));
+    source = readConfig();
+    if (source !== null) {
+      jobs = parseJobs(source);
       const prior = existsSync(file)
         ? JSON.parse(readFileSync(file, "utf8"))
         : {};
@@ -134,9 +143,113 @@ export function createEngine(
         error || (op === "run" ? "Started" : s.paused ? "Paused" : "Resumed"),
     };
   }
+  function getDrafts(token: string): Draft[] {
+    if (error || controller.signal.aborted) throw Error("Editor unavailable");
+    if (revision !== token)
+      throw Error("Jobs changed. Refresh and reopen the editor.");
+    if (readConfig() !== source)
+      throw Error("File changed on disk. Reload the plugin before editing.");
+    return source === null ? [] : JSON.parse(source).jobs;
+  }
+
+  function edit({ id, revision }: Pick<Change, "id" | "revision">) {
+    const draft = getDrafts(revision).find((job) => job.id === id);
+    if (!draft) throw Error("Job no longer exists");
+    return draft;
+  }
+
+  function change({ id, revision: token, op, job }: Change) {
+    const fail = (message: string) => ({ ok: false, message });
+    let drafts: Draft[];
+    try {
+      drafts = getDrafts(token);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : "Cannot read configuration");
+    }
+    const index = drafts.findIndex((j) => j.id === id);
+    if (op === "create" && index >= 0)
+      return fail("That job ID is already in use.");
+    if (op !== "create" && index < 0) return fail("Job no longer exists.");
+    if (states.get(id)?.status === "running")
+      return fail("Wait for this job to finish.");
+    if (op === "delete") drafts.splice(index, 1);
+    else {
+      if (!job || job.id !== id) return fail("Job ID cannot change.");
+      if (op === "create") drafts.push(job);
+      else drafts[index] = job;
+    }
+    const raw = JSON.stringify({ jobs: drafts }, null, 2) + "\n";
+    let compiled: Entry[];
+    try {
+      compiled = parseJobs(raw);
+    } catch (e) {
+      if (e instanceof RangeError)
+        return fail("Enter a valid time zone, such as Europe/Istanbul.");
+      if (e instanceof Error && "issues" in e && Array.isArray(e.issues)) {
+        const field = e.issues[0]?.path?.[2];
+        return fail(
+          field
+            ? "Check the " + field + " field."
+            : "Check the job settings and the 100-job limit.",
+        );
+      }
+      return fail(
+        "Enter a valid five-field cron expression with a future run.",
+      );
+    }
+
+    const next = compiled.find((j) => j.id === id);
+    const previous = jobs[index];
+    const state = states.get(id);
+    let updated: State | undefined;
+    if (next) {
+      const cadence = next.cron + " " + next.timezone;
+      updated = state
+        ? { ...state }
+        : {
+            paused: false,
+            status: "waiting",
+            detail: "",
+            last: null,
+            cadence,
+            next: advance(next),
+          };
+      if (updated.cadence !== cadence) {
+        updated.cadence = cadence;
+        updated.next = advance(next);
+      }
+      if (
+        previous &&
+        (["check", "cwd", "action", "onChange"] as const).some(
+          (k) => !isDeepStrictEqual(previous[k], next[k]),
+        )
+      ) {
+        delete updated.digest;
+      }
+    }
+    const tmp = configPath + "." + randomUUID() + ".tmp";
+    try {
+      writeFileSync(tmp, raw, { mode: 0o600, flag: "wx" });
+      renameSync(tmp, configPath);
+    } catch {
+      return fail("Could not save jobs.json. Check host file permissions.");
+    }
+    source = raw;
+    revision = randomUUID();
+    jobs = compiled;
+    if (updated) states.set(id, updated);
+    else states.delete(id);
+    if (!persist())
+      return fail(
+        "Configuration saved, but state could not be written. Reload the plugin.",
+      );
+    return { ok: true, message: op === "delete" ? "Deleted" : "Saved" };
+  }
+
   function status() {
     return {
       configPath,
+      revision,
       error,
       jobs: jobs.map((j) => {
         const { paused, next, last, status, detail } = states.get(j.id)!;
@@ -161,5 +274,12 @@ export function createEngine(
       }),
     };
   }
-  return { tick, control, status, stop: () => controller.abort() };
+  return {
+    tick,
+    control,
+    status,
+    edit,
+    change,
+    stop: () => controller.abort(),
+  };
 }

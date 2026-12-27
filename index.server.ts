@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createEngine } from "./server/engine";
-import { controlRpc, statusRpc } from "./shared/rpc";
+import { controlRpc, statusRpc, editRpc, changeRpc } from "./shared/rpc";
 
 export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
@@ -20,6 +20,8 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(statusRpc, engine.status);
   server.handle(controlRpc, engine.control);
+  server.handle(editRpc, engine.edit);
+  server.handle(changeRpc, engine.change);
   const timer = setInterval(engine.tick, 5000);
   return () => {
     clearInterval(timer);

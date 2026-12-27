@@ -3,7 +3,8 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
-import { controlRpc, statusRpc } from "../shared/rpc";
+import { Editor, type Session } from "./editor";
+import { controlRpc, statusRpc, editRpc } from "../shared/rpc";
 
 function timestamp(value: string | null, timeZone: string) {
   if (!value) return "—";
@@ -57,6 +58,53 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
   const problem = query.error?.message || query.data?.error;
   const visible = jobs.filter((j) => filter === "All" || j.paused === (filter === "Paused"));
 
+  const loadDraft = useRpc(editRpc);
+  const [session, setSession] = useState<Session | null>(null);
+  const [loadingId, setLoadingId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const busy = action.isPending || loadingId !== null || !!problem || !query.data;
+  async function edit(id?: string) {
+    if (!query.data || busy) return;
+    const revision = query.data.revision;
+    setLoadError("");
+    setConfirm(null);
+    setLoadingId(id ?? "");
+    try {
+      const initial = id ? await loadDraft({ id, revision }) : undefined;
+      setSession({ revision, initial });
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : "Could not load job.");
+      void query.refetch();
+    } finally {
+      setLoadingId(null);
+    }
+  }
+
+  if (session)
+    return (
+      <Editor
+        theme={theme}
+        layout={layout}
+        session={session}
+        blocked={
+          problem ||
+          (query.data?.revision !== session.revision
+            ? "Jobs changed. Cancel and reopen to load the latest version."
+            : jobs.some((job) => job.id === session.initial?.id && job.status === "running")
+              ? "Wait for this job to finish before changing it."
+              : "")
+        }
+        close={(saved) => {
+          setSession(null);
+          if (saved) {
+            action.reset();
+            setFilter("All");
+            void query.refetch();
+          }
+        }}
+      />
+    );
+
   function button(label: string, icon: string, press: () => void, disabled = false, primary = false) {
     const color = primary ? c.accentForeground : c.foreground;
     return (
@@ -88,7 +136,14 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
       contentContainerStyle={{ padding: compact ? 16 : 32 }}
     >
       <View style={{ width: "100%", maxWidth: 960, alignSelf: "center", gap: 14 }}>
-        <View style={{ ...row, justifyContent: "space-between" }}>
+        <View
+          style={{
+            ...row,
+            justifyContent: "space-between",
+            flexDirection: compact ? "column" : "row",
+            alignItems: compact ? "stretch" : "center",
+          }}
+        >
           <View style={{ flex: 1, gap: 6 }}>
             <View style={row}>
               <Icon name="Server" size={14} color={c.foregroundMuted} />
@@ -98,7 +153,18 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
               Conditional schedules
             </Text>
           </View>
-          {button("Refresh", "RefreshCw", () => void query.refetch(), query.isFetching)}
+          <View style={row}>
+            {button(
+              "Refresh",
+              "RefreshCw",
+              () => {
+                setLoadError("");
+                void query.refetch();
+              },
+              query.isFetching,
+            )}
+            {button("New job", "Plus", () => void edit(), busy, true)}
+          </View>
         </View>
         <View style={{ ...row, flexWrap: "wrap", gap: 4, marginVertical: 4 }}>
           {(["All", "Active", "Paused"] as const).map((item) => {
@@ -132,17 +198,15 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
             );
           })}
         </View>
-        {problem ? (
+        {problem || loadError ? (
           <Text selectable style={{ color: c.statusDanger, fontSize: body }}>
-            {problem}
+            {problem || loadError}
           </Text>
         ) : null}
         {query.isLoading ? <Text style={muted}>Loading schedules…</Text> : null}
         {query.data && !problem && !visible.length ? (
           <Text style={{ color: c.foreground, fontSize: body }}>
-            {jobs.length
-              ? "No schedules match this filter."
-              : "Add jobs to the configuration file below, then reload the plugin."}
+            {jobs.length ? "No schedules match this filter." : "Select New job to set up a schedule."}
           </Text>
         ) : null}
         {visible.map((job) => {
@@ -151,7 +215,7 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
             action.variables?.id === job.id && !pending
               ? action.error?.message || (action.data?.ok ? null : action.data?.message)
               : null;
-          const disabled = action.isPending || !!problem;
+          const disabled = busy;
           const running = job.status.toLowerCase() === "running";
           const statusColor = /error|fail/i.test(job.status)
             ? c.statusDanger
@@ -203,6 +267,12 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
                   </View>
                 </View>
                 <View style={{ ...row, flexWrap: "wrap" }}>
+                  {button(
+                    loadingId === job.id ? "Loading…" : "Edit",
+                    "Pencil",
+                    () => void edit(job.id),
+                    disabled || running,
+                  )}
                   {button(
                     job.paused ? "Resume" : "Pause",
                     job.paused ? "RotateCw" : "Pause",
