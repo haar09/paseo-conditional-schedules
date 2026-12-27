@@ -2,6 +2,9 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { z } from "zod";
+import { redact, type Variables } from "./environment";
+import { assertPromptCompleted, isProvider, promptArgs } from "./prompt";
+import type { Script } from "../shared/rpc";
 import { Cron } from "croner";
 
 const argv = z
@@ -9,6 +12,13 @@ const argv = z
   .min(1)
   .refine((args) => Boolean(args[0]?.trim()));
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/);
+const script = z.strictObject({
+  language: z.enum(["python", "javascript", "bash"]),
+  code: z
+    .string()
+    .max(131072)
+    .refine((code) => !!code.trim() && !code.includes("\0")),
+});
 const job = z
   .strictObject({
     id,
@@ -20,15 +30,29 @@ const job = z
     timezone: z.string().default("UTC"),
     cwd: z.string().min(1).default(homedir()),
     check: argv.optional(),
+    script: script.optional(),
+    sealed: z.string().optional(),
+    linkedSchedule: id.optional(),
+    captureOutput: z.boolean().default(false),
     onChange: z.boolean().default(false),
     timeoutSeconds: z.number().int().min(1).max(86400).default(300),
     action: z.union([
+      z.strictObject({ script }),
+      z.strictObject({
+        prompt: z.string().trim().min(1).max(32000),
+        provider: z.string().trim().refine(isProvider),
+      }),
       z.strictObject({ command: argv }),
       z.strictObject({ schedule: id }),
       z.strictObject({ notify: z.string().trim().min(1).max(200) }),
     ]),
   })
-  .refine((j) => !j.onChange || j.check, "onChange requires check");
+  .refine((j) => !(j.script && j.check), "Select a single check")
+  .refine(
+    (j) => !j.linkedSchedule || "script" in j.action,
+    "Only scripts can link a schedule",
+  )
+  .refine((j) => !j.onChange || j.check || j.script, "onChange requires check");
 
 export type Job = z.infer<typeof job>;
 export function parseJobs(raw: string) {
@@ -46,7 +70,33 @@ export function parseJobs(raw: string) {
   });
 }
 
-function execute(args: string[], job: Job, signal: AbortSignal) {
+type Runtime = {
+  env: Variables;
+  stateDir: string;
+  log: (text: string) => void;
+};
+function execute(
+  program: string[] | Script,
+  job: Job,
+  signal: AbortSignal,
+  runtime?: Runtime,
+  output?: string,
+) {
+  const script = Array.isArray(program) ? undefined : program;
+  const args = Array.isArray(program)
+    ? program
+    : {
+        python: ["python3", "-"],
+        javascript: ["node", "-"],
+        bash: ["bash", "-s"],
+      }[program.language];
+  const env = {
+    ...process.env,
+    ...(script?.language === "python" ? { PYTHONSAFEPATH: "1" } : {}),
+    ...runtime?.env,
+    ...(runtime ? { CONDITIONAL_STATE_DIR: runtime.stateDir } : {}),
+    ...(output !== undefined ? { CONDITIONAL_OUTPUT: output } : {}),
+  };
   return new Promise<{ code: number; text: string }>((resolve, reject) => {
     if (signal.aborted) throw Error("Stopped");
     const group = process.platform !== "win32";
@@ -54,7 +104,14 @@ function execute(args: string[], job: Job, signal: AbortSignal) {
       cwd: job.cwd,
       shell: false,
       detached: group,
-      stdio: ["ignore", "pipe", "ignore"],
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.on("error", () => {}); // Early exit may close stdin before the write completes.
+    child.stdin.end(script?.code);
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      if (stderr.length < 65536) stderr += chunk;
     });
     let text = "";
     let failure = "";
@@ -68,6 +125,8 @@ function execute(args: string[], job: Job, signal: AbortSignal) {
         /* process already ended */
       }
       child.stdout.destroy();
+      child.stderr.destroy();
+      child.stdin.destroy();
     }
     const abort = () => stop("Stopped");
     signal.addEventListener("abort", abort, { once: true });
@@ -85,6 +144,17 @@ function execute(args: string[], job: Job, signal: AbortSignal) {
     child.once("close", (code) => {
       clearTimeout(timeout);
       signal.removeEventListener("abort", abort);
+      if (runtime && job.captureOutput) {
+        const clean = (value: string) => redact(value, runtime.env);
+        runtime.log(
+          [
+            text.length > 65536 ? "[stdout omitted]" : clean(text).trimEnd(),
+            stderr.length >= 65536 ? "[stderr omitted]" : clean(stderr).trimEnd(),
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        );
+      }
       if (failure || code === null)
         reject(Error(failure || "Command terminated"));
       else resolve({ code, text: text.trim() });
@@ -98,11 +168,13 @@ export async function dispatch(
   previous: string | undefined,
   notify: Notify,
   signal: AbortSignal,
+  runtime?: Runtime,
 ) {
   let text = "";
   let digest = previous;
-  if (j.check) {
-    const result = await execute(j.check, j, signal);
+  const check = j.script ?? j.check;
+  if (check) {
+    const result = await execute(check, j, signal, runtime);
     if (result.code === 1)
       return { status: "skipped", detail: "Condition false" };
     if (result.code !== 0) throw Error("Check exited " + result.code);
@@ -116,18 +188,30 @@ export async function dispatch(
   }
   if (signal.aborted) throw Error("Stopped");
   const action = j.action;
+  const safe = runtime ? redact(text, runtime.env) : text;
   if ("notify" in action) {
     await notify(
       j.name || j.id,
-      action.notify.replaceAll("{{output}}", () => text).slice(0, 500),
+      action.notify.replaceAll("{{output}}", () => safe).slice(0, 500),
     );
   } else {
     const args =
-      "command" in action
-        ? action.command
-        : ["paseo", "schedule", "run-once", action.schedule, "--json"];
-    const { code } = await execute(args, j, signal);
+      "script" in action
+        ? action.script
+        : "prompt" in action
+          ? promptArgs(action, safe, j.cwd, j.timeoutSeconds)
+          : "command" in action
+            ? action.command
+            : ["paseo", "schedule", "run-once", action.schedule, "--json"];
+    const { code, text: response } = await execute(
+      args,
+      j,
+      signal,
+      runtime,
+      "script" in action || "command" in action ? text : undefined,
+    );
     if (code !== 0) throw Error("Action exited " + code);
+    if ("prompt" in action) assertPromptCompleted(response);
   }
   return { status: "succeeded", detail: "Action completed", digest };
 }

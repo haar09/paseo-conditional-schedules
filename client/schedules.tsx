@@ -4,7 +4,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Editor, type Session } from "./editor";
-import { controlRpc, statusRpc, editRpc } from "../shared/rpc";
+import { controlRpc, statusRpc, editRpc, logsRpc } from "../shared/rpc";
 
 function timestamp(value: string | null, timeZone: string) {
   if (!value) return "—";
@@ -50,6 +50,16 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
       await query.refetch();
     },
   });
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const fetchLogs = useRpc(logsRpc);
+  const logs = useQuery({
+    queryKey: ["conditional-schedules", host.id, "history", expanded],
+    queryFn: () => fetchLogs({ id: expanded! }),
+    enabled: !!expanded,
+    retry: false,
+    gcTime: 0,
+    refetchInterval: 10000,
+  });
   const [confirm, setConfirm] = useState<string | null>(null);
   const [filter, setFilter] = useState<"All" | "Active" | "Paused">("All");
   const jobs = query.data?.jobs ?? [];
@@ -68,6 +78,7 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
     const revision = query.data.revision;
     setLoadError("");
     setConfirm(null);
+    setExpanded(null);
     setLoadingId(id ?? "");
     try {
       const initial = id ? await loadDraft({ id, revision }) : undefined;
@@ -104,6 +115,12 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
         }}
       />
     );
+
+  function tone(status: string) {
+    if (/error|fail/i.test(status)) return c.statusDanger;
+    if (/skip|idle|wait|never/i.test(status)) return c.foregroundMuted;
+    return c.statusSuccess;
+  }
 
   function button(label: string, icon: string, press: () => void, disabled = false, primary = false) {
     const color = primary ? c.accentForeground : c.foreground;
@@ -159,6 +176,7 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
               "RefreshCw",
               () => {
                 setLoadError("");
+                if (expanded) void logs.refetch();
                 void query.refetch();
               },
               query.isFetching,
@@ -176,6 +194,7 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
                 accessibilityState={{ selected }}
                 onPress={() => {
                   setFilter(item);
+                  setExpanded(null);
                   setConfirm(null);
                 }}
                 style={{
@@ -217,11 +236,7 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
               : null;
           const disabled = busy;
           const running = job.status.toLowerCase() === "running";
-          const statusColor = /error|fail/i.test(job.status)
-            ? c.statusDanger
-            : /skip|idle|wait|never/i.test(job.status)
-              ? c.foregroundMuted
-              : c.statusSuccess;
+          const statusColor = tone(job.status);
           const icon = /notify|notification/i.test(job.action)
             ? "Bell"
             : /agent|prompt|schedule/i.test(job.action)
@@ -318,11 +333,70 @@ function HostSchedules({ theme, layout, host }: Pick<PluginScreenProps, "theme" 
                 <Text style={{ ...muted, color: job.paused ? c.statusWarning : c.foreground }}>
                   {job.paused ? "Paused" : "Next run  " + timestamp(job.next, job.timezone)}
                 </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: expanded === job.id }}
+                  onPress={() => setExpanded(expanded === job.id ? null : job.id)}
+                  style={{ ...row, marginLeft: "auto", paddingVertical: compact ? 7 : 0 }}
+                >
+                  <Icon name="History" size={15} color={c.foregroundMuted} />
+                  <Text style={{ ...muted, fontWeight: "600" }}>
+                    {expanded === job.id ? "Hide history" : "History"}
+                  </Text>
+                </Pressable>
               </View>
               {!!job.detail && (
                 <Text selectable style={muted}>
                   {job.detail}
                 </Text>
+              )}
+              {expanded === job.id && (
+                <View style={{ gap: 10 }}>
+                  {logs.isLoading && <Text style={muted}>Loading history…</Text>}
+                  {logs.error && (
+                    <Text selectable style={{ ...muted, color: c.statusDanger }}>
+                      {logs.error.message}
+                    </Text>
+                  )}
+                  {logs.data?.runs.length === 0 && <Text style={muted}>No completed runs yet.</Text>}
+                  {logs.data?.runs.map((run, i) => (
+                    <View
+                      key={run.started + "-" + i}
+                      style={{ gap: 8, borderTopWidth: 1, borderTopColor: c.border, paddingTop: 10 }}
+                    >
+                      <View style={{ ...row, flexWrap: "wrap" }}>
+                        <Text
+                          style={{
+                            ...muted,
+                            color: tone(run.status),
+                            textTransform: "capitalize",
+                            fontWeight: "600",
+                          }}
+                        >
+                          {run.status}
+                        </Text>
+                        <Text style={muted}>
+                          {timestamp(run.started, job.timezone)} ·{" "}
+                          {((Date.parse(run.ended) - Date.parse(run.started)) / 1000).toFixed(2)} s
+                        </Text>
+                        <Text selectable style={muted}>
+                          {run.detail}
+                        </Text>
+                      </View>
+                      {!!run.output && (
+                        <ScrollView
+                          nestedScrollEnabled
+                          style={{ maxHeight: 180, borderRadius: 6, backgroundColor: c.surface0 }}
+                          contentContainerStyle={{ padding: 10 }}
+                        >
+                          <Text selectable style={{ ...mono, color: c.foreground }}>
+                            {run.output}
+                          </Text>
+                        </ScrollView>
+                      )}
+                    </View>
+                  ))}
+                </View>
               )}
               {confirm === job.id && !job.paused && (
                 <View style={{ ...row, flexWrap: "wrap" }}>

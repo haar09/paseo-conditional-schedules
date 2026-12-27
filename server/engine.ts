@@ -7,12 +7,16 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Change, Draft } from "../shared/rpc";
+import { unlock, updateEnv } from "./environment";
+import { nativeEditor } from "./native";
+import type { Change, Draft, Run } from "../shared/rpc";
 import { join } from "node:path";
 import { dispatch, parseJobs, type Notify } from "./jobs";
 
 type Entry = ReturnType<typeof parseJobs>[number];
+type Stored = Omit<Draft, "envKeys"> & { sealed?: string };
 type State = {
+  runs?: Run[];
   cadence: string;
   next: string | null;
   paused: boolean;
@@ -99,13 +103,36 @@ export function createEngine(
     s.status = "running";
     s.detail = "";
     if (!persist()) return;
+    let output = "";
     try {
-      Object.assign(s, await dispatch(j, s.digest, notify, controller.signal));
+      const stateDir = join(dir, "data", j.id);
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const env = unlock(dir, j.id, j.sealed);
+      Object.assign(
+        s,
+        await dispatch(j, s.digest, notify, controller.signal, {
+          env,
+          stateDir,
+          log: (text) => {
+            output = (output + "\n" + text).trim().slice(-4096);
+          },
+        }),
+      );
     } catch (e) {
       s.status = "failed";
       s.detail = e instanceof Error ? e.message : "Action failed";
     }
     if (!controller.signal.aborted) {
+      s.runs = [
+        {
+          started: s.last,
+          ended: now().toISOString(),
+          status: s.status,
+          detail: s.detail,
+          output,
+        },
+        ...(s.runs ?? []),
+      ].slice(0, 30);
       persist();
       console.log(j.id, s.status, s.detail);
     }
@@ -143,7 +170,7 @@ export function createEngine(
         error || (op === "run" ? "Started" : s.paused ? "Paused" : "Resumed"),
     };
   }
-  function getDrafts(token: string): Draft[] {
+  function getDrafts(token: string): Stored[] {
     if (error || controller.signal.aborted) throw Error("Editor unavailable");
     if (revision !== token)
       throw Error("Jobs changed. Refresh and reopen the editor.");
@@ -155,12 +182,15 @@ export function createEngine(
   function edit({ id, revision }: Pick<Change, "id" | "revision">) {
     const draft = getDrafts(revision).find((job) => job.id === id);
     if (!draft) throw Error("Job no longer exists");
-    return draft;
+    const { sealed, ...visible } = draft;
+    return sealed
+      ? { ...visible, envKeys: Object.keys(unlock(dir, id, sealed)) }
+      : visible;
   }
 
-  function change({ id, revision: token, op, job }: Change) {
+  function change({ id, revision: token, op, job, env }: Change) {
     const fail = (message: string) => ({ ok: false, message });
-    let drafts: Draft[];
+    let drafts: Stored[];
     try {
       drafts = getDrafts(token);
     } catch (e) {
@@ -175,8 +205,20 @@ export function createEngine(
     if (op === "delete") drafts.splice(index, 1);
     else {
       if (!job || job.id !== id) return fail("Job ID cannot change.");
-      if (op === "create") drafts.push(job);
-      else drafts[index] = job;
+      const { envKeys, ...fields } = job;
+      let sealed = drafts[index]?.sealed;
+      if (env && Object.keys(env).length) {
+        try {
+          sealed = updateEnv(dir, id, sealed, env);
+        } catch {
+          return fail(
+            "Check variable names, environment size and the host key.",
+          );
+        }
+      }
+      const stored = { ...fields, sealed };
+      if (op === "create") drafts.push(stored);
+      else drafts[index] = stored;
     }
     const raw = JSON.stringify({ jobs: drafts }, null, 2) + "\n";
     let compiled: Entry[];
@@ -220,9 +262,9 @@ export function createEngine(
       }
       if (
         previous &&
-        (["check", "cwd", "action", "onChange"] as const).some(
-          (k) => !isDeepStrictEqual(previous[k], next[k]),
-        )
+        (
+          ["check", "script", "sealed", "cwd", "action", "onChange"] as const
+        ).some((k) => !isDeepStrictEqual(previous[k], next[k]))
       ) {
         delete updated.digest;
       }
@@ -254,17 +296,21 @@ export function createEngine(
       jobs: jobs.map((j) => {
         const { paused, next, last, status, detail } = states.get(j.id)!;
         const action =
-          "schedule" in j.action
-            ? "Paseo schedule"
-            : "notify" in j.action
-              ? "Notification"
-              : "Command";
+          "script" in j.action
+            ? j.action.script.language + " script"
+            : "prompt" in j.action
+              ? "Agent prompt"
+              : "schedule" in j.action
+                ? "Paseo schedule"
+                : "notify" in j.action
+                  ? "Notification"
+                  : "Command";
         return {
           id: j.id,
           name: j.name || j.id,
           cron: j.cron,
           timezone: j.timezone,
-          action: (j.check ? "Check + " : "") + action,
+          action: (j.check || j.script ? "Check + " : "") + action,
           paused,
           next: paused ? null : next,
           last,
@@ -274,7 +320,20 @@ export function createEngine(
       }),
     };
   }
+  const native = nativeEditor((id) => {
+    const j = jobs.find((j) => j.id === id);
+    return {
+      target:
+        j && ("schedule" in j.action ? j.action.schedule : j.linkedSchedule),
+      running:
+        states.get(id)?.status === "running" ||
+        controller.signal.aborted ||
+        !!error,
+    };
+  });
   return {
+    native,
+    logs: ({ id }: { id: string }) => ({ runs: states.get(id)?.runs ?? [] }),
     tick,
     control,
     status,
