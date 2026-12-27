@@ -50,28 +50,74 @@ test("exit 1 skips, other nonzero codes fail closed", async () => {
   }
 });
 
-test("run-once passes literal args only", async (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), "cli-"));
+function fakeSchedule(t: import("node:test").TestContext, mode = "retry") {
+  const cwd = mkdtempSync(join(tmpdir(), "fake-paseo-"));
   const path = process.env.PATH;
   t.after(() => {
     process.env.PATH = path;
     rmSync(cwd, { recursive: true });
   });
   const cli = join(cwd, "paseo");
-  writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$@" > args\n');
+  writeFileSync(
+    cli,
+    `#!${process.execPath}
+const fs=require("node:fs");
+const mode=${JSON.stringify(mode)};
+const args=process.argv.slice(2);
+const runs=fs.existsSync("history")?JSON.parse(fs.readFileSync("history")):[{id:"old",status:"succeeded",endedAt:"old"}];
+if(args[1]==="run-once"){
+  fs.appendFileSync("args",args.join(" ")+"\\n");
+  const status=mode==="retry" && runs.length===1?"failed":"succeeded";
+  if(mode!=="stale")runs.push({id:"run-"+runs.length,status,endedAt:"stamp-"+runs.length});
+  if(mode==="race")runs.push({id:"other",status:"succeeded",endedAt:"another"});
+  fs.writeFileSync("history",JSON.stringify(runs));
+  if(mode==="broken"){console.log("not JSON");process.exit(0)}
+}
+const lastRunAt=mode==="mismatch"&&args[1]==="run-once"?"unrelated":runs.at(-1).endedAt;
+console.log(JSON.stringify({id:"abc123",status:"paused",lastRunAt,...(args[1]==="inspect"?{runs,prompt:"x".repeat(70000)}:{})}));
+`,
+  );
   chmodSync(cli, 0o700);
-  process.env.PATH = cwd + ":" + path;
-  const [job] = parse({
+  process.env.PATH = cwd;
+  const job = {
     ...base,
     cwd,
     check: node("console.log('untrusted')"),
+    onChange: true,
     action: { schedule: "abc123" },
-  });
-  await dispatch(job, undefined, send, signal);
+  };
+  writeFileSync(join(cwd, "jobs.json"), JSON.stringify({ jobs: [job] }));
+  return { cwd, job };
+}
+
+test("exit zero on failed run retries the same event, then deduplicates after success", async (t) => {
+  const { cwd, job } = fakeSchedule(t);
+  const statuses = [];
+  for (let i = 0; i < 3; i++) {
+    const e = createEngine(cwd, send);
+    assert.ok(e.control({ id: job.id, op: "run" }).ok);
+    for (let n = 0; n < 500 && e.status().jobs[0].status === "running"; n++)
+      await delay(20);
+    statuses.push(e.status().jobs[0].status);
+    e.stop();
+  }
+  assert.deepEqual(statuses, ["failed", "succeeded", "skipped"]);
   assert.equal(
     readFileSync(join(cwd, "args"), "utf8"),
-    "schedule\nrun-once\nabc123\n--json\n",
+    "schedule run-once abc123 --json\n".repeat(2),
   );
+});
+
+test("reject stale, ambiguous, malformed and mismatched schedule results", async (t) => {
+  for (const mode of ["stale", "race", "broken", "mismatch"]) {
+    await t.test(mode, async (child) => {
+      const { job } = fakeSchedule(child, mode);
+      await assert.rejects(
+        dispatch(parse(job)[0], undefined, send, signal),
+        /schedule/i,
+      );
+    });
+  }
 });
 
 test("bound runtime and output, handle missing executables", async () => {

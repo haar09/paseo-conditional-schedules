@@ -81,6 +81,7 @@ function execute(
   signal: AbortSignal,
   runtime?: Runtime,
   output?: string,
+  stdoutLimit = 65536,
 ) {
   const script = Array.isArray(program) ? undefined : program;
   const args = Array.isArray(program)
@@ -136,7 +137,7 @@ function execute(
     );
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       text += chunk;
-      if (text.length > 65536) stop("Output limit exceeded");
+      if (text.length > stdoutLimit) stop("Output limit exceeded");
     });
     child.on("error", () => {
       failure ||= "Could not start command";
@@ -149,7 +150,9 @@ function execute(
         runtime.log(
           [
             text.length > 65536 ? "[stdout omitted]" : clean(text).trimEnd(),
-            stderr.length >= 65536 ? "[stderr omitted]" : clean(stderr).trimEnd(),
+            stderr.length >= 65536
+              ? "[stderr omitted]"
+              : clean(stderr).trimEnd(),
           ]
             .filter(Boolean)
             .join("\n"),
@@ -160,6 +163,69 @@ function execute(
       else resolve({ code, text: text.trim() });
     });
   });
+}
+
+const summary = z.object({ id: z.string(), lastRunAt: z.string().nullable() });
+const history = summary.extend({
+  runs: z.array(
+    z.object({
+      id: z.string().min(1),
+      status: z.string(),
+      endedAt: z.string().nullable(),
+    }),
+  ),
+});
+
+// run-once reports the schedule's status, even if its agent failed.
+// Match its completion time to exactly one new run in the full history.
+async function runSchedule(
+  id: string,
+  job: Job,
+  signal: AbortSignal,
+  runtime?: Runtime,
+) {
+  const inspect = async () => {
+    // Inspection includes previous prompts and outputs. Never capture them in the job log.
+    const result = await execute(
+      ["paseo", "schedule", "inspect", id, "--json"],
+      { ...job, captureOutput: false },
+      signal,
+      runtime,
+      undefined,
+      16 * 1024 * 1024,
+    );
+    const data = history.safeParse(parseSchedule(result.text));
+    if (result.code !== 0 || !data.success || data.data.id !== id)
+      throw Error("Invalid schedule history");
+    return data.data.runs;
+  };
+  const before = await inspect();
+  if (before.some((run) => !run.endedAt))
+    throw Error("Schedule already running");
+  const seen = new Set(before.map((run) => run.id));
+  const result = await execute(
+    ["paseo", "schedule", "run-once", id, "--json"],
+    job,
+    signal,
+    runtime,
+  );
+  if (result.code !== 0) throw Error("Schedule command exited " + result.code);
+  const response = summary.safeParse(parseSchedule(result.text));
+  if (!response.success || response.data.id !== id || !response.data.lastRunAt)
+    throw Error("Invalid schedule result");
+  const added = (await inspect()).filter((run) => !seen.has(run.id));
+  if (added.length !== 1 || added[0].endedAt !== response.data.lastRunAt)
+    throw Error("Cannot verify schedule run");
+  if (added[0].status !== "succeeded")
+    throw Error("Schedule run did not succeed");
+}
+
+function parseSchedule(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw Error("Invalid schedule response");
+  }
 }
 
 export type Notify = (title: string, body: string) => Promise<void>;
@@ -194,15 +260,15 @@ export async function dispatch(
       j.name || j.id,
       action.notify.replaceAll("{{output}}", () => safe).slice(0, 500),
     );
+  } else if ("schedule" in action) {
+    await runSchedule(action.schedule, j, signal, runtime);
   } else {
     const args =
       "script" in action
         ? action.script
         : "prompt" in action
           ? promptArgs(action, safe, j.cwd, j.timeoutSeconds)
-          : "command" in action
-            ? action.command
-            : ["paseo", "schedule", "run-once", action.schedule, "--json"];
+          : action.command;
     const { code, text: response } = await execute(
       args,
       j,

@@ -63,7 +63,7 @@ Add credentials through **Environment variables**. The editor returns names only
 
 For a saved **Paseo schedule** action, use **Load prompt** and **Save prompt** to edit the native prompt separately. For a **Code** action that handles dispatch itself, enter a linked schedule ID to enable the same editor. Linking alone never triggers a run. Keep the ID in your code aligned with the linked ID.
 
-The schedule action calls `paseo schedule run-once <id> --json` using the daemon environment. A CLI timeout can leave the agent running. Check the original schedule's logs before retrying.
+The schedule action calls `paseo schedule run-once <id> --json` using the daemon environment. The plugin inspects the schedule before and after the call. It requires exactly one new successful run whose end time matches the CLI summary before recording an output hash. A failed or unverifiable result leaves the event eligible for retry. A CLI timeout can leave the agent running. Check the original schedule's logs before retrying.
 
 ## Job reference
 
